@@ -912,12 +912,19 @@ def _validate_equality_constraints(model: Model) -> None:
 
 @wp.kernel
 def _clear_dense_row_state(
-    slot_counter: wp.array[int], dense_contact_world_flag: wp.array[int], dropped: wp.array2d[int]
+    slot_counter: wp.array[int],
+    dense_contact_world_flag: wp.array[int],
+    dropped: wp.array2d[int],
+    any_dense_row_active: wp.array[int],
+    any_dense_contact_active: wp.array[int],
 ):
-    """Clear allocation state and row-loss counters together."""
+    """Clear allocation state, row-loss counters and active-phase flags together."""
     world = wp.tid()
     slot_counter[world] = 0
     dense_contact_world_flag[world] = 0
+    if world == 0:
+        any_dense_row_active[0] = 0
+        any_dense_contact_active[0] = 0
     for family in range(dropped.shape[0]):
         dropped[family, world] = 0
 
@@ -937,6 +944,8 @@ def _finalize_constraint_status(
     dense_count: wp.array[int],
     mf_count: wp.array[int],
     propagation_count: wp.array[int],
+    finalized_dense_count: wp.array[int],
+    dense_contact_world_flag: wp.array[int],
     dropped: wp.array2d[int],
     cross_world_contacts: wp.array[int],
     contact_count: wp.array[int],
@@ -948,6 +957,8 @@ def _finalize_constraint_status(
     has_responding_global: int,
     overflow: wp.array[wp.bool],
     overflow_causes: wp.array2d[int],
+    any_dense_row_active: wp.array[int],
+    any_dense_contact_active: wp.array[int],
 ):
     """Latch invalid-world status and its kinds of loss until reset; counts come from the per-family finalize kernels.
 
@@ -973,6 +984,11 @@ def _finalize_constraint_status(
         world = -1
         if has_responding_global != 0:
             world = 0
+    if slot < global_slot:
+        if finalized_dense_count[slot] > 0:
+            any_dense_row_active[0] = 1
+        if dense_contact_world_flag[slot] != 0:
+            any_dense_contact_active[0] = 1
     if world >= 0:
         if dense_count[world] > dense_capacity or dropped[0, world] > 0:
             overflow_causes[slot, _OVERFLOW_CAUSE_DENSE] = 1
@@ -4024,6 +4040,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         # can still produce separate free-body rows in that case.
         self._has_mf_rows = self._has_free_rigid_bodies and (
             not self._propagation_active or self._rigid_velocity_limit_slot is not None
+        )
+        # When propagation is the only writer to free-body twists during a solve pass,
+        # stage them once on entry and flush them once on exit regardless of free-body count.
+        self._free_twists_propagation_only = (
+            self._propagation_active and self._has_free_rigid_bodies and not self._has_mf_rows
         )
         self._allocate_sparse_diagonal_buffers(model)
         # Contact rows keep row_parent for their friction/patch load linkage; torsion keeps
@@ -8261,19 +8282,21 @@ class SolverSteel(SolverBase, CouplingInterface):
             elif row_phases:
                 # One kernel per row phase the schedule launches, each with its phase compiled in.
                 has_internal_rows, has_velocity_limits = self._internal_row_phases()
+                has_contact_phase = not self._propagation_active or self._has_dense_contact_candidates
                 if self._row_schedule == "contact_then_internal" and not self._propagation_active:
                     phases = (1, 2)
                 elif self._row_schedule == "contact_then_internal":
-                    phases = (4, 2) if has_internal_rows or has_velocity_limits else (4,)
+                    phases = (4,) * has_contact_phase + (2,) * (has_internal_rows or has_velocity_limits)
                 else:
-                    phases = (3,) * has_internal_rows + (4,) + (5,) * has_velocity_limits
+                    has_phase3 = has_internal_rows and not (self._propagation_active and self._parallel_limits)
+                    phases = (3,) * has_phase3 + (4,) * has_contact_phase + (5,) * has_velocity_limits
                 self._pgs_solve_mf_gs_kernels = {
                     phase: self._pgs_solve_mf_gs_kernel_for_phase(row_phase=phase) for phase in phases
                 }
             else:
                 self._pgs_solve_mf_gs_kernels = {0: self._pgs_solve_mf_gs_kernel_for_phase()}
             if model.device.is_cuda:
-                self._pgs_solve_mf_gs_kernel = next(iter(self._pgs_solve_mf_gs_kernels.values()))
+                self._pgs_solve_mf_gs_kernel = next(iter(self._pgs_solve_mf_gs_kernels.values()), None)
             self._init_local_solve_kernels(device_arch, mf_rows)
 
     def _init_local_solve_kernels(self, device_arch: str, mf_rows: int) -> None:
@@ -8397,6 +8420,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._compliance.dense_gamma if self._compliance is not None else self._compliance_off_gamma,
             self._compliance.mf_gamma if self._compliance is not None else self._compliance_off_gamma,
             self._momentum_scratch,
+            self._dense_contact_world_flag,
+            self._dense_v_out_changed,
         ]
 
     def _launch_pgs_solve(
@@ -10286,6 +10311,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     temporal_input=state_in.joint_qd if self._temporal_steps > 1 else None,
                     contact_dt=dt / self._temporal_steps,
                 )
+                if self._propagation_colored:
+                    self._prepare_colored_unit_meta()
                 if self._local_joints is not None:
                     self._local_joints.launch_sweeps(self, launch)
                 elif (
@@ -11804,7 +11831,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         wp.launch(
             _clear_dense_row_state,
             dim=self._world_count,
-            inputs=[self._slot_counter, self._dense_contact_world_flag, self._row_dropped_all],
+            inputs=[
+                self._slot_counter,
+                self._dense_contact_world_flag,
+                self._row_dropped_all,
+                self._any_dense_row_active,
+                self._any_dense_contact_active,
+            ],
             device=model.device,
         )
         if not reuse_rows:
@@ -12720,6 +12753,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._slot_counter,
                 mf_slot_counter,
                 self._propagation_slot_counter,
+                self._constraint_count,
+                self._dense_contact_world_flag,
                 self._row_dropped_all,
                 self._cross_world_contacts,
                 contacts.rigid_contact_count if contacts is not None else self._dummy_contact_count,
@@ -12731,6 +12766,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(self._has_responding_global),
                 self.constraint_overflow,
                 self._overflow_causes,
+                self._any_dense_row_active,
+                self._any_dense_contact_active,
             ],
             device=model.device,
         )
@@ -13483,6 +13520,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         device = model.device
         worlds = max(self._world_count, 1)
         self._dense_contact_world_flag = wp.zeros((worlds,), dtype=wp.int32, device=device)
+        self._dense_v_out_changed = wp.zeros((worlds,), dtype=wp.int32, device=device)
+        self._any_dense_row_active = wp.zeros((1,), dtype=wp.int32, device=device)
+        self._any_dense_contact_active = wp.zeros((1,), dtype=wp.int32, device=device)
+        self._propagation_cache_always_fits = False
         self._propagation_constraint_count = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._propagation_slot_counter = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._propagation_first_rejected_slot = wp.full((worlds,), _ROW_SLOT_UNBOUNDED, dtype=wp.int32, device=device)
@@ -13595,6 +13636,19 @@ class SolverSteel(SolverBase, CouplingInterface):
         for size in self._propagation_cached_warps:
             art_eligible[(plan.response_dof_count == size) & (plan.is_free_rigid == 0)] = 1
         self._propagation_cache_art_eligible = wp.array(art_eligible, dtype=wp.int32, device=device)
+        # Only bodies referenced by model.shape_body can appear in propagation_body_list.
+        # When every world's eligible colliding-body count fits the cache capacity,
+        # compute_propagation_cache_world_flag is always 1 and the tree-walk fallback is a no-op.
+        if cached and self._propagation_cache_max_bodies > 0:
+            world_eligible_bodies = np.zeros(worlds, dtype=np.int32)
+            shape_body = model.shape_body.numpy()
+            if shape_body.size:
+                colliding = np.unique(shape_body[shape_body >= 0])
+                arts = self._body_to_articulation.numpy()[colliding]
+                eligible_arts = arts[(arts >= 0) & (art_eligible[np.maximum(arts, 0)] != 0)]
+                if eligible_arts.size:
+                    np.add.at(world_eligible_bodies, plan.articulation_world[eligible_arts], 1)
+            self._propagation_cache_always_fits = int(world_eligible_bodies.max()) <= self._propagation_cache_max_bodies
         self._propagation_world_body_start = None
         self._propagation_world_bodies = None
         if self._ordered_rows and self._propagation_needs_body_map:
@@ -14678,62 +14732,75 @@ class SolverSteel(SolverBase, CouplingInterface):
         wp.capture_if(self._propagation_dynamics_active, on_true=solve)
 
     def _propagation_refresh_twists(
-        self, *, force: bool, refresh_free: bool = True, changed: wp.array | None = None
+        self,
+        *,
+        force: bool,
+        refresh_free: bool = True,
+        changed: wp.array | None = None,
+        world_flag: wp.array | None = None,
+        refresh_trees: bool = True,
     ) -> None:
         """Recompute the propagation body twists from ``v_out``.
 
-        Without ``force`` the tree pass skips worlds without dense contact rows; free-body
-        twists are always copied. With ``changed``, native trees refresh only when marked there.
+        Without ``force`` the tree pass skips worlds whose ``world_flag`` entry (defaulting to
+        ``_dense_contact_world_flag``) is zero; free-body twists are copied when ``refresh_free``
+        is set. With ``changed``, native trees refresh only when marked there.
         """
         model = self.model
-        for size, arts in self._propagation_refresh_arts.items():
-            n_arts = len(arts)
-            if self._propagation_native_tree[size]:
-                wp.launch_tiled(
-                    self._propagation_refresh_kernels[size],
-                    dim=[n_arts],
-                    inputs=[
-                        arts,
-                        self._propagation_tree_activity,
-                        self._art_to_world,
-                        self._dense_contact_world_flag,
-                        int(force),
-                        self._propagation_starts,
-                        model.joint_parent,
-                        model.joint_child,
-                        model.joint_qd_start,
-                        self._propagation_joint_parent_slot,
-                        self._propagation_joint_S_flat,
-                        self._propagation_body_com_rel,
-                        self._v_out,
-                        changed,
-                    ],
-                    outputs=[self._propagation_body_qd],
-                    block_dim=32,
-                    device=model.device,
-                )
-            else:
-                wp.launch(
-                    refresh_propagation_tree_body_qd_for_size,
-                    dim=n_arts,
-                    inputs=[
-                        arts,
-                        self._propagation_tree_activity,
-                        self._art_to_world,
-                        self._dense_contact_world_flag,
-                        int(force),
-                        self._propagation_starts,
-                        model.joint_parent,
-                        model.joint_child,
-                        model.joint_qd_start,
-                        self._propagation_joint_S_flat,
-                        self._propagation_body_com_rel,
-                        self._v_out,
-                    ],
-                    outputs=[self._propagation_body_qd],
-                    device=model.device,
-                    block_dim=self._serial_block_dim(n_arts),
-                )
+        skip_trees = (
+            not refresh_trees
+            or (not force and changed is None and world_flag is None and not self._has_dense_contact_candidates)
+        )
+        flag = self._dense_contact_world_flag if world_flag is None else world_flag
+        if not skip_trees:
+            for size, arts in self._propagation_refresh_arts.items():
+                n_arts = len(arts)
+                if self._propagation_native_tree[size]:
+                    wp.launch_tiled(
+                        self._propagation_refresh_kernels[size],
+                        dim=[n_arts],
+                        inputs=[
+                            arts,
+                            self._propagation_tree_activity,
+                            self._art_to_world,
+                            flag,
+                            int(force),
+                            self._propagation_starts,
+                            model.joint_parent,
+                            model.joint_child,
+                            model.joint_qd_start,
+                            self._propagation_joint_parent_slot,
+                            self._propagation_joint_S_flat,
+                            self._propagation_body_com_rel,
+                            self._v_out,
+                            changed,
+                        ],
+                        outputs=[self._propagation_body_qd],
+                        block_dim=32,
+                        device=model.device,
+                    )
+                else:
+                    wp.launch(
+                        refresh_propagation_tree_body_qd_for_size,
+                        dim=n_arts,
+                        inputs=[
+                            arts,
+                            self._propagation_tree_activity,
+                            self._art_to_world,
+                            flag,
+                            int(force),
+                            self._propagation_starts,
+                            model.joint_parent,
+                            model.joint_child,
+                            model.joint_qd_start,
+                            self._propagation_joint_S_flat,
+                            self._propagation_body_com_rel,
+                            self._v_out,
+                        ],
+                        outputs=[self._propagation_body_qd],
+                        device=model.device,
+                        block_dim=self._serial_block_dim(n_arts),
+                    )
         if self._has_free_rigid_bodies and refresh_free and not self._share_free_twists:
             wp.launch(
                 refresh_propagation_free_body_qd_from_vout,
@@ -14779,6 +14846,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if tree_groups is None:
             tree_groups = self._mixed_impulse_arts or self._propagation_tree_arts
         for size, arts in tree_groups.items():
+            if self._propagation_cache_always_fits and size in self._propagation_cached_kernels:
+                continue
             n_arts = len(arts)
             tree_inputs = [
                 self._propagation_starts,
@@ -14853,6 +14922,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         freeze_drive_rows: bool = False,
         friction_start_iteration: int = 0,
         iteration_offset: int = 0,
+        world_v_changed_mode: int = 0,
     ) -> None:
         """Run matrix-free sweeps restricted to the row families of ``row_phase`` (0 for all)."""
         if not self.model.device.is_cuda:
@@ -14891,6 +14961,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(row_phase),
                 int(friction_start_iteration),
                 int(iteration_offset),
+                int(world_v_changed_mode),
             ],
             outputs=[self._v_out],
             block_dim=32,
@@ -15038,7 +15109,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=self.model.device)
         # Compact temporal sweeps already have the free twists in place. Publish them
         # once per sweep for integration after the contact and joint updates.
-        self._propagation_propagate_impulses(flush_free=self._temporal_steps == 1 or not self._propagation_only_sizes)
+        self._propagation_propagate_impulses(
+            flush_free=self._temporal_steps == 1 or not self._free_twists_propagation_only
+        )
 
     def _compute_propagation_velocity_pass_rhs(self, dt: float) -> None:
         """Build the propagation right-hand side of the velocity-only iterations from the position solve."""
@@ -15190,171 +15263,233 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not self._has_dense_contact_candidates
             else None
         )
-        for iteration in range(iteration_offset, iteration_offset + iterations):
-            if temporal_input is not None:
-                if iteration and has_velocity_limits:
-                    self._propagation_refresh_twists(force=True)
-                self._begin_temporal_sweep(temporal_input, contact_dt, iteration)
-            if self._limit_ends is not None:
-                arts = self._articulation_world_index.elements
-                parallel = self._limit_axis is not None
-                wp.launch(
-                    _sweep_articulation_limits,
-                    dim=(len(arts), 32 if parallel else 1),
-                    inputs=[
-                        arts,
-                        self._art_to_world,
-                        self._articulation_world_dof_offset,
-                        self._articulation_response_dof_count,
-                        self._articulation_dof_start,
-                        self._limit_ends,
-                        self._limit_axis,
-                        bool(self._limit_width),
-                        parallel,
-                        self._J_world,
-                        self._Y_world,
-                        rhs,
-                        self._diag,
-                        self._relaxation,
-                    ],
-                    outputs=[self._impulses, self._v_out, changed],
-                    device=model.device,
-                )
-            elif has_internal_rows and not contact_then_internal:
-                phase(3, iteration_offset=iteration)
-            if not self._propagation_only_sizes or self._has_dense_contact_candidates:
-                phase(4, iteration_offset=iteration)
-            # Only propagation accesses free twists in a compact sweep. Stage once on
-            # entry and publish once on exit, including when retracing a velocity pass.
-            self._propagation_refresh_twists(
-                force=refresh_forced,
-                refresh_free=not self._propagation_only_sizes
-                or (iteration == iteration_offset and temporal_input is None),
-                changed=changed,
+        def run_iterations(*, dense_active: bool, dense_contacts_active: bool) -> None:
+            run_limit_sweep = dense_active and self._limit_ends is not None
+            run_phase3 = dense_active and self._limit_ends is None and has_internal_rows and not contact_then_internal
+            run_phase4 = dense_active and dense_contacts_active
+            run_phase5 = dense_active and has_velocity_limits and not contact_then_internal
+            run_phase2 = dense_active and contact_then_internal and (has_internal_rows or has_velocity_limits)
+            track_world_changed = (
+                model.device.is_cuda
+                and temporal_input is None
+                and not run_limit_sweep
+                and not run_phase5
+                and (run_phase3 or run_phase4)
             )
-            self._snapshot_propagation_cache_twists()
-            if self._propagation_colored:
-                self._launch_colored_sweep(
-                    propagation_rhs,
-                    regularize=regularize,
-                    friction_start_iteration=friction_start_iteration,
-                    global_iter=iteration,
-                    tail_start=tail_start,
+            refresh_trees = dense_active and (
+                run_limit_sweep or run_phase3 or run_phase4 or run_phase5 or temporal_input is not None
+            )
+            for iteration in range(iteration_offset, iteration_offset + iterations):
+                if temporal_input is not None:
+                    if iteration and has_velocity_limits:
+                        self._propagation_refresh_twists(force=True)
+                    self._begin_temporal_sweep(temporal_input, contact_dt, iteration)
+                if run_limit_sweep:
+                    arts = self._articulation_world_index.elements
+                    parallel = self._limit_axis is not None
+                    wp.launch(
+                        _sweep_articulation_limits,
+                        dim=(len(arts), 32 if parallel else 1),
+                        inputs=[
+                            arts,
+                            self._art_to_world,
+                            self._articulation_world_dof_offset,
+                            self._articulation_response_dof_count,
+                            self._articulation_dof_start,
+                            self._limit_ends,
+                            self._limit_axis,
+                            bool(self._limit_width),
+                            parallel,
+                            self._J_world,
+                            self._Y_world,
+                            rhs,
+                            self._diag,
+                            self._relaxation,
+                        ],
+                        outputs=[self._impulses, self._v_out, changed],
+                        device=model.device,
+                    )
+                elif run_phase3:
+                    phase(3, iteration_offset=iteration, world_v_changed_mode=1 if track_world_changed else 0)
+                if run_phase4:
+                    phase(
+                        4,
+                        iteration_offset=iteration,
+                        world_v_changed_mode=(2 if run_phase3 else 1) if track_world_changed else 0,
+                    )
+                # When propagation is the sole writer to free twists, stage once on entry
+                # and publish once on exit, including when retracing a velocity pass.
+                self._propagation_refresh_twists(
+                    force=False if track_world_changed else refresh_forced,
+                    refresh_free=not self._free_twists_propagation_only
+                    or (iteration == iteration_offset and temporal_input is None),
+                    changed=None if track_world_changed else changed,
+                    world_flag=self._dense_v_out_changed if track_world_changed else None,
+                    refresh_trees=refresh_trees,
                 )
-            elif not model.device.is_cuda:
-                # CPU fallback: world-serial twin of the native propagation row sweep.
-                wp.launch(
-                    pgs_solve_propagation_contact_cpu,
-                    dim=self._world_count,
-                    inputs=[
-                        self._propagation_constraint_count,
-                        self._propagation_body_a,
-                        self._propagation_body_b,
-                        self._propagation_MiJt_a,
-                        self._propagation_MiJt_b,
-                        self._propagation_J_a,
-                        self._propagation_J_b,
-                        self._propagation_eff_mass_inv,
+                self._snapshot_propagation_cache_twists()
+                if self._propagation_colored:
+                    self._launch_colored_sweep(
                         propagation_rhs,
-                        self._propagation_row_w,
-                        self._propagation_row_type,
-                        self._propagation_row_parent,
-                        self._propagation_row_mu,
-                        self._relaxation,
-                        int(regularize),
-                        int(friction_start_iteration),
-                        int(iteration),
-                    ],
-                    outputs=[
-                        self._propagation_impulses,
-                        self._propagation_body_qd,
-                        self._propagation_body_impulses,
-                    ],
-                    device=model.device,
-                )
-            else:
-                wp.launch_tiled(
-                    self._pgs_solve_propagation_kernel,
-                    dim=[(self._world_count + wpb - 1) // wpb],
-                    inputs=[
-                        self._world_count,
-                        self._propagation_constraint_count,
-                        self._propagation_body_a,
-                        self._propagation_body_b,
-                        self._propagation_MiJt_a,
-                        self._propagation_MiJt_b,
-                        self._propagation_J_a,
-                        self._propagation_J_b,
-                        self._propagation_eff_mass_inv,
-                        propagation_rhs,
-                        self._propagation_row_type,
-                        self._propagation_row_parent,
-                        self._propagation_row_mu,
-                        self._propagation_row_w,
-                        self._propagation_torsion_head,
-                        self._propagation_torsion_first,
-                        self._propagation_torsion_next,
-                        self._propagation_torsion_row_radius,
-                        self._relaxation,
-                        int(regularize),
-                        int(friction_start_iteration),
-                        int(iteration),
-                    ],
-                    outputs=[
-                        self._propagation_impulses,
-                        self._propagation_body_qd,
-                        self._propagation_body_impulses,
-                    ],
-                    block_dim=32 * wpb,
-                    device=model.device,
-                )
-            last = iteration == iteration_offset + iterations - 1
-            flush = not self._propagation_only_sizes or last or temporal_input is not None
-            if self._local_joints is None:
-                self._propagation_propagate_impulses(flush_free=flush)
-            else:
-                self._propagation_propagate_impulses(flush_free=False)
-                self._local_joints.solve(
-                    self,
-                    propagation_rhs is self._propagation_rhs,
-                    flush,
-                    reverse=iteration - iteration_offset >= (iterations + 1) // 2,
-                    merge_payloads=merge_payloads,
-                )
-            if self._compact_velocity_limits and (not contact_then_internal or last):
-                # In the split schedule all speed projections follow the contact
-                # sweeps. Independent bodies can do these iterations in one launch.
-                wp.launch(
-                    sweep_free_velocity_limits,
-                    dim=self._free_rigid_body_count,
-                    inputs=[
-                        self._free_rigid_body_indices,
-                        self._body_to_articulation,
-                        self._articulation_dof_start,
-                        model.body_flags,
-                        self._constraint_art_active,
-                        self._rigid_body_max_linear_velocity,
-                        self._rigid_body_max_angular_velocity,
-                        self._free_root_anchor,
-                        self._v_hat,
-                        self._mf_body_Hinv,
-                        self._velocity_limit_activation_fraction,
-                        iterations if contact_then_internal else 1,
-                    ],
-                    outputs=[self._propagation_body_qd, self._v_out],
-                    device=model.device,
-                )
-            if has_velocity_limits and not contact_then_internal:
-                phase(5, iteration_offset=iteration)
-            if temporal_input is not None:
-                wp.launch(
-                    accumulate_temporal_velocity,
-                    dim=model.joint_dof_count,
-                    inputs=[self._v_out, 1.0 / iterations, iteration == 0, self._qd_work],
-                    device=model.device,
-                )
-        if contact_then_internal and (has_internal_rows or has_velocity_limits):
-            phase(2, iterations, iteration_offset=iteration_offset)
+                        regularize=regularize,
+                        friction_start_iteration=friction_start_iteration,
+                        global_iter=iteration,
+                        tail_start=tail_start,
+                    )
+                elif not model.device.is_cuda:
+                    # CPU fallback: world-serial twin of the native propagation row sweep.
+                    wp.launch(
+                        pgs_solve_propagation_contact_cpu,
+                        dim=self._world_count,
+                        inputs=[
+                            self._propagation_constraint_count,
+                            self._propagation_body_a,
+                            self._propagation_body_b,
+                            self._propagation_MiJt_a,
+                            self._propagation_MiJt_b,
+                            self._propagation_J_a,
+                            self._propagation_J_b,
+                            self._propagation_eff_mass_inv,
+                            propagation_rhs,
+                            self._propagation_row_w,
+                            self._propagation_row_type,
+                            self._propagation_row_parent,
+                            self._propagation_row_mu,
+                            self._relaxation,
+                            int(regularize),
+                            int(friction_start_iteration),
+                            int(iteration),
+                        ],
+                        outputs=[
+                            self._propagation_impulses,
+                            self._propagation_body_qd,
+                            self._propagation_body_impulses,
+                        ],
+                        device=model.device,
+                    )
+                else:
+                    wp.launch_tiled(
+                        self._pgs_solve_propagation_kernel,
+                        dim=[(self._world_count + wpb - 1) // wpb],
+                        inputs=[
+                            self._world_count,
+                            self._propagation_constraint_count,
+                            self._propagation_body_a,
+                            self._propagation_body_b,
+                            self._propagation_MiJt_a,
+                            self._propagation_MiJt_b,
+                            self._propagation_J_a,
+                            self._propagation_J_b,
+                            self._propagation_eff_mass_inv,
+                            propagation_rhs,
+                            self._propagation_row_type,
+                            self._propagation_row_parent,
+                            self._propagation_row_mu,
+                            self._propagation_row_w,
+                            self._propagation_torsion_head,
+                            self._propagation_torsion_first,
+                            self._propagation_torsion_next,
+                            self._propagation_torsion_row_radius,
+                            self._relaxation,
+                            int(regularize),
+                            int(friction_start_iteration),
+                            int(iteration),
+                        ],
+                        outputs=[
+                            self._propagation_impulses,
+                            self._propagation_body_qd,
+                            self._propagation_body_impulses,
+                        ],
+                        block_dim=32 * wpb,
+                        device=model.device,
+                    )
+                last = iteration == iteration_offset + iterations - 1
+                flush = not self._free_twists_propagation_only or last or temporal_input is not None
+                if self._local_joints is None:
+                    self._propagation_propagate_impulses(flush_free=flush)
+                else:
+                    self._propagation_propagate_impulses(flush_free=False)
+                    self._local_joints.solve(
+                        self,
+                        propagation_rhs is self._propagation_rhs,
+                        flush,
+                        reverse=iteration - iteration_offset >= (iterations + 1) // 2,
+                        merge_payloads=merge_payloads,
+                    )
+                if self._compact_velocity_limits and (not contact_then_internal or last):
+                    # In the split schedule all speed projections follow the contact
+                    # sweeps. Independent bodies can do these iterations in one launch.
+                    wp.launch(
+                        sweep_free_velocity_limits,
+                        dim=self._free_rigid_body_count,
+                        inputs=[
+                            self._free_rigid_body_indices,
+                            self._body_to_articulation,
+                            self._articulation_dof_start,
+                            model.body_flags,
+                            self._constraint_art_active,
+                            self._rigid_body_max_linear_velocity,
+                            self._rigid_body_max_angular_velocity,
+                            self._free_root_anchor,
+                            self._v_hat,
+                            self._mf_body_Hinv,
+                            self._velocity_limit_activation_fraction,
+                            iterations if contact_then_internal else 1,
+                        ],
+                        outputs=[self._propagation_body_qd, self._v_out],
+                        device=model.device,
+                    )
+                if run_phase5:
+                    phase(5, iteration_offset=iteration)
+                if temporal_input is not None:
+                    wp.launch(
+                        accumulate_temporal_velocity,
+                        dim=model.joint_dof_count,
+                        inputs=[self._v_out, 1.0 / iterations, iteration == 0, self._qd_work],
+                        device=model.device,
+                    )
+            if run_phase2:
+                phase(2, iterations, iteration_offset=iteration_offset)
+
+        can_branch_dense = (
+            can_capture_condition(model.device)
+            and temporal_input is None
+            and not self._has_mf_rows
+            and not self._velocity_limits_fused
+            and (has_internal_rows or self._has_dense_contact_candidates or has_velocity_limits)
+        )
+        if self._propagation_colored:
+            self._prepare_colored_unit_meta()
+        if not can_branch_dense:
+            run_iterations(dense_active=True, dense_contacts_active=self._has_dense_contact_candidates)
+        else:
+            def on_dense_active() -> None:
+                if self._has_dense_contact_candidates and (has_internal_rows or has_velocity_limits):
+                    wp.capture_if(
+                        self._any_dense_contact_active,
+                        on_true=lambda: run_iterations(dense_active=True, dense_contacts_active=True),
+                        on_false=lambda: run_iterations(dense_active=True, dense_contacts_active=False),
+                    )
+                else:
+                    run_iterations(dense_active=True, dense_contacts_active=self._has_dense_contact_candidates)
+
+            wp.capture_if(
+                self._any_dense_row_active,
+                on_true=on_dense_active,
+                on_false=lambda: run_iterations(dense_active=False, dense_contacts_active=False),
+            )
+
+    def _prepare_colored_unit_meta(self) -> None:
+        """Build the colored sweep's step-invariant unit records and friction setups once before branching."""
+        if not self._color_unit_meta_stale:
+            return
+        if self._wide_color_passes:
+            if self._color_unit_friction_setup is not None:
+                self._color_unit_meta_stale = False
+                self._launch_friction_setup(grouped=True)
+        elif self._pgs_solve_propagation_colored_warp_kernel is not None and self._colored_prefetch:
+            self._color_unit_meta_stale = False
+            self._launch_gather_unit_meta()
 
     def _launch_colored_sweep(
         self,
@@ -19162,6 +19297,12 @@ def _get_pgs_solve_mf_gs_kernel(
                 __syncwarp();
             }}
         }}"""
+    v_writeback_cond = "true" if nesterov_momentum else "any_changed != 0"
+    impulse_writeback_cond = (
+        "true"
+        if nesterov_momentum
+        else "any_changed != 0 || velocity_limit_pass || iteration_offset < friction_start_iteration"
+    )
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     const unsigned MASK = 0xFFFFFFFF;
@@ -19169,7 +19310,10 @@ def _get_pgs_solve_mf_gs_kernel(
 
     int m_dense = world_constraint_count.data[world];
     int m_mf = mf_constraint_count.data[world];
-    if (m_dense == 0 && m_mf == 0) return;
+    if (m_dense == 0 && m_mf == 0) {{
+        if (world_v_changed_mode == 1 && lane == 0) world_v_changed.data[world] = 0;
+        return;
+    }}
 {factor_fallback_skip}
     if (m_dense > {M_D}) m_dense = {M_D};
     if (m_mf > {M_MF}) m_mf = {M_MF};{local_internal_skip}
@@ -19183,6 +19327,13 @@ def _get_pgs_solve_mf_gs_kernel(
     int contact_rows = 1;
     int internal_rows = 1;
 {phase_bounds}
+    if (contact_rows && !internal_rows && dense_contact_world_flag.data[world] == 0) {{
+        dense_main_end = 0;
+        if (!velocity_limit_pass && mf_main_end == 0) {{
+            if (world_v_changed_mode == 1 && lane == 0) world_v_changed.data[world] = 0;
+            return;
+        }}
+    }}
 
     int dof_map_base = world * {D};
     int off_dense = world * {M_D};
@@ -19222,6 +19373,7 @@ def _get_pgs_solve_mf_gs_kernel(
 {torsion_link_build}
 {dense_pipe_decl}
 {momentum_init}
+    int any_changed = 0;
     for (int iter = 0; iter < iterations; iter++) {{
         const int global_iter = iteration_offset + iter;
         int iteration_changed = 0;
@@ -19396,19 +19548,27 @@ def _get_pgs_solve_mf_gs_kernel(
 {clamp_adjustment}
         }}
 
+        const unsigned sweep_changed = __ballot_sync(MASK, iteration_changed != 0);
+        if (sweep_changed != 0u) any_changed = 1;
         // An exactly stationary sweep is a fixed point once friction rows are active; later
         // sweeps are redundant.
-        if (global_iter >= friction_start_iteration && __ballot_sync(MASK, iteration_changed != 0) == 0u) {{{momentum_exit}
+        if (global_iter >= friction_start_iteration && sweep_changed == 0u) {{{momentum_exit}
             break;
         }}
     }}
+    if (world_v_changed_mode == 1 && lane == 0) world_v_changed.data[world] = any_changed;
+    else if (world_v_changed_mode == 2 && any_changed && lane == 0) world_v_changed.data[world] = 1;
 
-    for (int d = lane; d < {D}; d += 32) {{
-        int global_dof = world_dof_indices.data[dof_map_base + d];
-        if (global_dof >= 0) v_out.data[global_dof] = s_v[d];
+    if ({v_writeback_cond}) {{
+        for (int d = lane; d < {D}; d += 32) {{
+            int global_dof = world_dof_indices.data[dof_map_base + d];
+            if (global_dof >= 0) v_out.data[global_dof] = s_v[d];
+        }}
     }}
-    for (int i = lane; i < m_dense; i += 32) world_impulses.data[off_dense + i] = s_lam_dense[i];
-    for (int i = lane; i < m_mf; i += 32) mf_impulses.data[off_mf + i] = s_lam_mf[i];
+    if ({impulse_writeback_cond}) {{
+        for (int i = lane; i < m_dense; i += 32) world_impulses.data[off_dense + i] = s_lam_dense[i];
+        for (int i = lane; i < m_mf; i += 32) mf_impulses.data[off_mf + i] = s_lam_mf[i];
+    }}
 #endif
 """
 
@@ -19561,6 +19721,8 @@ def _get_pgs_solve_mf_gs_kernel(
         compliance_dense_gamma: wp.array2d[float],
         compliance_mf_gamma: wp.array2d[float],
         momentum_scratch: wp.array2d[float],
+        dense_contact_world_flag: wp.array[int],
+        world_v_changed: wp.array[int],
         iterations: int,
         omega: float,
         regularize: int,
@@ -19568,6 +19730,7 @@ def _get_pgs_solve_mf_gs_kernel(
         row_phase: int,
         friction_start_iteration: int,
         iteration_offset: int,
+        world_v_changed_mode: int,
         v_out: wp.array[float],
     ): ...
 
@@ -19603,6 +19766,8 @@ def _get_pgs_solve_mf_gs_kernel(
         compliance_dense_gamma: wp.array2d[float],
         compliance_mf_gamma: wp.array2d[float],
         momentum_scratch: wp.array2d[float],
+        dense_contact_world_flag: wp.array[int],
+        world_v_changed: wp.array[int],
         iterations: int,
         omega: float,
         regularize: int,
@@ -19610,6 +19775,7 @@ def _get_pgs_solve_mf_gs_kernel(
         row_phase: int,
         friction_start_iteration: int,
         iteration_offset: int,
+        world_v_changed_mode: int,
         v_out: wp.array[float],
     ):
         world, _lane = wp.tid()
@@ -19646,6 +19812,8 @@ def _get_pgs_solve_mf_gs_kernel(
             compliance_dense_gamma,
             compliance_mf_gamma,
             momentum_scratch,
+            dense_contact_world_flag,
+            world_v_changed,
             iterations,
             omega,
             regularize,
@@ -19653,6 +19821,7 @@ def _get_pgs_solve_mf_gs_kernel(
             row_phase,
             friction_start_iteration,
             iteration_offset,
+            world_v_changed_mode,
             v_out,
         )
 
@@ -19814,6 +19983,8 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
         compliance_dense_gamma: wp.array2d[float],
         compliance_mf_gamma: wp.array2d[float],
         momentum_scratch: wp.array2d[float],
+        dense_contact_world_flag: wp.array[int],
+        world_v_changed: wp.array[int],
         iterations: int,
         omega: float,
         regularize: int,
@@ -19821,6 +19992,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
         row_phase: int,
         friction_start_iteration: int,
         iteration_offset: int,
+        world_v_changed_mode: int,
         v_out: wp.array[float],
     ): ...
 
@@ -19857,6 +20029,8 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
         compliance_dense_gamma: wp.array2d[float],
         compliance_mf_gamma: wp.array2d[float],
         momentum_scratch: wp.array2d[float],
+        dense_contact_world_flag: wp.array[int],
+        world_v_changed: wp.array[int],
         iterations: int,
         omega: float,
         regularize: int,
@@ -19864,6 +20038,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
         row_phase: int,
         friction_start_iteration: int,
         iteration_offset: int,
+        world_v_changed_mode: int,
         v_out: wp.array[float],
     ):
         world, _lane = wp.tid()
@@ -19901,6 +20076,8 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
             compliance_dense_gamma,
             compliance_mf_gamma,
             momentum_scratch,
+            dense_contact_world_flag,
+            world_v_changed,
             iterations,
             omega,
             regularize,
@@ -19908,6 +20085,7 @@ def _mf_gs_skip_local_kernel(snippet: str, name: str) -> "wp.Kernel":
             row_phase,
             friction_start_iteration,
             iteration_offset,
+            world_v_changed_mode,
             v_out,
         )
 

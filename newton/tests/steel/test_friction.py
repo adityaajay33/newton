@@ -694,8 +694,11 @@ def _solve_contact_block(device, tangent_mass, rhs, initial, capacity=32):
             wp.zeros((1, 1), dtype=float, device=device),
             # Nesterov momentum history: off.
             wp.zeros((1, 1), dtype=float, device=device),
+            wp.ones((1,), dtype=int, device=device),
+            wp.zeros((1,), dtype=int, device=device),
             1,
             1.0,
+            0,
             0,
             0,
             0,
@@ -1035,8 +1038,11 @@ def _coulomb_newton_mf_block(device, block):
             wp.zeros((1, 4), dtype=float, device=device),
             # Nesterov momentum history: off.
             wp.zeros((1, 1), dtype=float, device=device),
+            wp.zeros((1,), dtype=int, device=device),
+            wp.zeros((1,), dtype=int, device=device),
             1,
             1.0,
+            0,
             0,
             0,
             0,

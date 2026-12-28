@@ -3731,5 +3731,394 @@ for _fn in (
     add_function_test(TestSteelSchedule, _fn.__name__, _fn, devices=cuda_devices)
 
 
+
+
+def _build_arm_and_box_worlds(device, *, num_worlds: int = 1, box_max_linear_velocity: float | None = None):
+    """Build articulated 3-link arms (links 0 and 2 can self-collide) beside a free box on ground."""
+    builder = newton.ModelBuilder()
+    if box_max_linear_velocity is not None:
+        SolverSteel.register_custom_attributes(builder)
+    builder.add_ground_plane()
+    for _ in range(num_worlds):
+        sub = newton.ModelBuilder()
+        if box_max_linear_velocity is not None:
+            SolverSteel.register_custom_attributes(sub)
+        # Three-link planar arm in XZ: folding joint 1 and joint 2 brings link 2 into link 0.
+        b0 = sub.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.4), wp.quat_identity()))
+        sub.add_shape_sphere(b0, radius=0.14)
+        j0 = sub.add_joint_revolute(
+            parent=-1,
+            child=b0,
+            axis=wp.vec3(0.0, 1.0, 0.0),
+            parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.4), wp.quat_identity()),
+            child_xform=wp.transform_identity(),
+            limit_lower=-2.5,
+            limit_upper=2.5,
+        )
+        b1 = sub.add_link(xform=wp.transform(wp.vec3(0.32, 0.0, 0.4), wp.quat_identity()))
+        j1 = sub.add_joint_revolute(
+            parent=b0,
+            child=b1,
+            axis=wp.vec3(0.0, 1.0, 0.0),
+            parent_xform=wp.transform(wp.vec3(0.32, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform_identity(),
+            limit_lower=-3.0,
+            limit_upper=3.0,
+        )
+        b2 = sub.add_link(xform=wp.transform(wp.vec3(0.64, 0.0, 0.4), wp.quat_identity()))
+        sub.add_shape_sphere(b2, radius=0.14)
+        j2 = sub.add_joint_revolute(
+            parent=b1,
+            child=b2,
+            axis=wp.vec3(0.0, 1.0, 0.0),
+            parent_xform=wp.transform(wp.vec3(0.32, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform_identity(),
+            limit_lower=-3.0,
+            limit_upper=3.0,
+        )
+        sub.add_articulation([j0, j1, j2])
+
+        box_attrs = (
+            {"steel:rigid_body_max_linear_velocity": box_max_linear_velocity}
+            if box_max_linear_velocity is not None
+            else {}
+        )
+        box = sub.add_body(
+            xform=wp.transform(wp.vec3(1.2, 0.0, 0.12), wp.quat_identity()),
+            custom_attributes=box_attrs,
+        )
+        sub.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1)
+        builder.add_world(sub)
+    return builder.finalize(device=device)
+
+
+def test_propagation_omits_phase4_without_dense_contact_candidates(test, device):
+    """Omit phase 4 from both compilation and launch when propagation handles all contacts."""
+    model = _build_arm_and_box_worlds(device, num_worlds=2)
+
+    solver_no_dense = SolverSteel(
+        model,
+        solve_mode="colored",
+        articulated_contact_response="propagation",
+        propagation_same_articulation_rows=True,
+        enable_joint_limits=False,
+        iterations=6,
+    )
+    test.assertFalse(solver_no_dense._has_dense_contact_candidates)
+    test.assertNotIn(4, solver_no_dense._pgs_solve_mf_gs_kernels)
+    test.assertEqual(solver_no_dense._pgs_solve_mf_gs_kernels, {})
+    test.assertTrue(solver_no_dense._free_twists_propagation_only)
+    test.assertTrue(solver_no_dense._propagation_cache_always_fits)
+
+    launched_phases = []
+    orig_launch = solver_no_dense._launch_mf_gs_phase
+
+    def record_phase(row_phase, *args, **kwargs):
+        launched_phases.append(row_phase)
+        return orig_launch(row_phase, *args, **kwargs)
+
+    solver_no_dense._launch_mf_gs_phase = record_phase
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    pipeline.collide(state_0, contacts)
+    solver_no_dense.step(state_0, state_1, control, contacts, 1.0 / 240.0)
+    test.assertEqual(launched_phases, [])
+
+    solver_limits_only = SolverSteel(
+        model,
+        solve_mode="colored",
+        articulated_contact_response="propagation",
+        propagation_same_articulation_rows=True,
+        enable_joint_limits=True,
+        iterations=6,
+    )
+    test.assertNotIn(4, solver_limits_only._pgs_solve_mf_gs_kernels)
+    test.assertIn(3, solver_limits_only._pgs_solve_mf_gs_kernels)
+
+    solver_with_self = SolverSteel(
+        model,
+        solve_mode="colored",
+        articulated_contact_response="propagation",
+        propagation_same_articulation_rows=False,
+        enable_joint_limits=False,
+        iterations=6,
+    )
+    test.assertTrue(solver_with_self._has_dense_contact_candidates)
+    test.assertIn(4, solver_with_self._pgs_solve_mf_gs_kernels)
+
+
+def test_captured_inactive_to_active_phase_transitions_match_eager(test, device):
+    """CUDA-graph branching across inactive, limit-active, and self-colliding steps matches eager bit-for-bit."""
+    for solve_mode in ("colored", "serial"):
+        with test.subTest(solve_mode=solve_mode):
+            traces = {}
+            observed_flags = {}
+            for capture in (False, True):
+                model = _build_arm_and_box_worlds(device, num_worlds=2)
+                solver = SolverSteel(
+                    model,
+                    solve_mode=solve_mode,
+                    articulated_contact_response="propagation",
+                    propagation_same_articulation_rows=False,
+                    enable_joint_limits=True,
+                    joint_limit_activation_gap=0.15,
+                    contact_warmstart=True,
+                    iterations=8,
+                    deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                )
+                pipeline = newton.CollisionPipeline(
+                    model, contact_matching="latest", deterministic=wp.DeterministicMode.RUN_TO_RUN
+                )
+                contacts = pipeline.contacts()
+                state_0, state_1, control = model.state(), model.state(), model.control()
+
+                def step_once(
+                    s0=state_0,
+                    s1=state_1,
+                    ctrl=control,
+                    cts=contacts,
+                    sol=solver,
+                    pipe=pipeline,
+                ):
+                    pipe.collide(s0, cts)
+                    sol.step(s0, s1, ctrl, cts, 1.0 / 240.0)
+                    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                        wp.copy(getattr(s0, name), getattr(s1, name))
+
+                # Stage 0: both worlds away from limits and self-collision (inactive dense phases).
+                arm0_q0 = int(model.joint_q_start.numpy()[0])
+                arm1_q0 = int(model.joint_q_start.numpy()[4])
+                q_init = model.joint_q.numpy().copy()
+                q_init[arm0_q0 : arm0_q0 + 3] = [0.0, 0.0, 0.0]
+                q_init[arm1_q0 : arm1_q0 + 3] = [0.0, 0.0, 0.0]
+                state_0.joint_q.assign(q_init)
+                state_0.joint_qd.zero_()
+                newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+
+                if capture:
+                    with wp.ScopedCapture(device) as cap:
+                        step_once()
+
+                def run_step():
+                    if capture:
+                        wp.capture_launch(cap.graph)
+                    else:
+                        step_once()
+
+                def snapshot():
+                    wp.synchronize()
+                    return np.concatenate(
+                        [
+                            state_0.joint_q.numpy().ravel(),
+                            state_0.joint_qd.numpy().ravel(),
+                            state_0.body_q.numpy().ravel(),
+                            state_0.body_qd.numpy().ravel(),
+                        ]
+                    )
+
+                stage_snaps = []
+                flags_seen = {}
+
+                # 1) Inactive dense phases: 3 steps.
+                for _ in range(3):
+                    run_step()
+                stage_snaps.append(snapshot())
+                flags_seen["inactive"] = (
+                    int(solver._any_dense_row_active.numpy()[0]),
+                    int(solver._any_dense_contact_active.numpy()[0]),
+                )
+
+                # 2) World 0 enters joint limit while world 1 stays inactive (mixed world_v_changed).
+                q_lim = state_0.joint_q.numpy().copy()
+                q_lim[arm0_q0] = 2.48
+                qd_lim = state_0.joint_qd.numpy().copy()
+                qd_lim[0] = 6.0
+                state_0.joint_q.assign(q_lim)
+                state_0.joint_qd.assign(qd_lim)
+                newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+                for _ in range(4):
+                    run_step()
+                stage_snaps.append(snapshot())
+                flags_seen["limit_only"] = (
+                    int(solver._any_dense_row_active.numpy()[0]),
+                    int(solver._any_dense_contact_active.numpy()[0]),
+                )
+
+                # 3) World 0 moves back to neutral (inactive again).
+                q_back = state_0.joint_q.numpy().copy()
+                q_back[arm0_q0 : arm0_q0 + 3] = [0.0, 0.0, 0.0]
+                state_0.joint_q.assign(q_back)
+                state_0.joint_qd.zero_()
+                newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+                for _ in range(3):
+                    run_step()
+                stage_snaps.append(snapshot())
+                flags_seen["inactive_again"] = (
+                    int(solver._any_dense_row_active.numpy()[0]),
+                    int(solver._any_dense_contact_active.numpy()[0]),
+                )
+
+                # 4) In-place joint limit tightening without notify_model_changed activates dense rows.
+                upper = model.joint_limit_upper.numpy().copy()
+                upper[0] = 0.05
+                model.joint_limit_upper.assign(upper)
+                qd_push = state_0.joint_qd.numpy().copy()
+                qd_push[0] = 5.0
+                state_0.joint_qd.assign(qd_push)
+                newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+                for _ in range(3):
+                    run_step()
+                stage_snaps.append(snapshot())
+                flags_seen["inplace_limit"] = (
+                    int(solver._any_dense_row_active.numpy()[0]),
+                    int(solver._any_dense_contact_active.numpy()[0]),
+                )
+
+                # 5) Fold world 0's arm so link 2 self-collides with link 0 (phase 4 active).
+                upper[0] = 2.5
+                model.joint_limit_upper.assign(upper)
+                q_self = state_0.joint_q.numpy().copy()
+                # Link 0 at (0,0,0.4), link 1 at +0.32 X; rotating j1 by pi folds link 2 back onto link 0.
+                q_self[arm0_q0 : arm0_q0 + 3] = [0.0, 2.95, 0.0]
+                state_0.joint_q.assign(q_self)
+                state_0.joint_qd.zero_()
+                newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+                for _ in range(4):
+                    run_step()
+                stage_snaps.append(snapshot())
+                flags_seen["self_collision"] = (
+                    int(solver._any_dense_row_active.numpy()[0]),
+                    int(solver._any_dense_contact_active.numpy()[0]),
+                )
+
+                traces[capture] = np.asarray(stage_snaps)
+                observed_flags[capture] = flags_seen
+
+            test.assertEqual(observed_flags[True]["inactive"], (0, 0))
+            test.assertEqual(observed_flags[True]["limit_only"], (1, 0))
+            test.assertEqual(observed_flags[True]["inactive_again"], (0, 0))
+            test.assertEqual(observed_flags[True]["inplace_limit"], (1, 0))
+            test.assertEqual(observed_flags[True]["self_collision"], (1, 1))
+            np.testing.assert_array_equal(traces[True].view(np.uint32), traces[False].view(np.uint32))
+
+
+def test_free_twist_staging_guards_velocity_limits_and_schedules(test, device):
+    """Disable once-per-solve free twist staging when non-propagation rows write free DOFs."""
+    # Free-body velocity limits (non-compact) write free DOFs in phase 5, so staging stays per-iteration.
+    vlim_finals = []
+    for capture in (False, True):
+        model_vlim = _build_arm_and_box_worlds(device, num_worlds=1, box_max_linear_velocity=0.5)
+        solver_vlim = SolverSteel(
+            model_vlim,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            enable_joint_limits=False,
+            velocity_limit_activation_fraction=0.0,
+            iterations=6,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+        test.assertTrue(solver_vlim._has_mf_rows)
+        test.assertFalse(solver_vlim._free_twists_propagation_only)
+        pipeline = newton.CollisionPipeline(model_vlim, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        contacts = pipeline.contacts()
+        state_0, state_1, control = model_vlim.state(), model_vlim.state(), model_vlim.control()
+        qd0 = state_0.joint_qd.numpy().copy()
+        qd0[-6] = 3.0
+        state_0.joint_qd.assign(qd0)
+        newton.eval_fk(model_vlim, state_0.joint_q, state_0.joint_qd, state_0)
+
+        def step_vlim(s0=state_0, s1=state_1, ctrl=control, cts=contacts, sol=solver_vlim, pipe=pipeline):
+            pipe.collide(s0, cts)
+            sol.step(s0, s1, ctrl, cts, 1.0 / 240.0)
+            for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                wp.copy(getattr(s0, name), getattr(s1, name))
+
+        if capture:
+            with wp.ScopedCapture(device) as cap:
+                step_vlim()
+        for _ in range(5):
+            if capture:
+                wp.capture_launch(cap.graph)
+            else:
+                step_vlim()
+        wp.synchronize()
+        vlim_finals.append(state_0.joint_qd.numpy().copy())
+    np.testing.assert_array_equal(vlim_finals[1].view(np.uint32), vlim_finals[0].view(np.uint32))
+    test.assertLessEqual(float(np.abs(vlim_finals[1][-6])), 0.55)
+
+    # Plain arm + box enables once-per-solve staging and matches eager across schedules and velocity passes.
+    for schedule, vel_iters in (("interleaved", 0), ("interleaved", 4), ("contact_then_internal", 4)):
+        with test.subTest(schedule=schedule, velocity_iterations=vel_iters):
+            finals = []
+            for capture in (False, True):
+                model = _build_arm_and_box_worlds(device, num_worlds=1)
+                solver = SolverSteel(
+                    model,
+                    solve_mode="colored",
+                    articulated_contact_response="propagation",
+                    row_schedule=schedule,
+                    enable_joint_limits=True,
+                    joint_limit_activation_gap=0.2,
+                    contact_warmstart=True,
+                    iterations=6,
+                    velocity_iterations=vel_iters,
+                    deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                )
+                test.assertTrue(solver._free_twists_propagation_only)
+                pipeline = newton.CollisionPipeline(
+                    model, contact_matching="latest", deterministic=wp.DeterministicMode.RUN_TO_RUN
+                )
+                contacts = pipeline.contacts()
+                state_0, state_1, control = model.state(), model.state(), model.control()
+                newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+
+                def step_once(
+                    s0=state_0, s1=state_1, ctrl=control, cts=contacts, sol=solver, pipe=pipeline
+                ):
+                    pipe.collide(s0, cts)
+                    sol.step(s0, s1, ctrl, cts, 1.0 / 240.0)
+                    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                        wp.copy(getattr(s0, name), getattr(s1, name))
+
+                if capture:
+                    with wp.ScopedCapture(device) as cap:
+                        step_once()
+                for _ in range(6):
+                    if capture:
+                        wp.capture_launch(cap.graph)
+                    else:
+                        step_once()
+                wp.synchronize()
+                finals.append(
+                    np.concatenate([state_0.joint_q.numpy().ravel(), state_0.joint_qd.numpy().ravel()])
+                )
+            np.testing.assert_array_equal(finals[1].view(np.uint32), finals[0].view(np.uint32))
+
+
+def test_cache_always_fits_respects_colliding_body_cap(test, device):
+    """Skip the tree-walk fallback only when every world's cache-eligible colliding bodies fit the cap."""
+    model = _build_chain_model(device, chains=(6,), spheres=("base", "mid", "deep"))
+    fits = _make_solver(model, "propagation", cached=True, cache_max_bodies=8)
+    test.assertTrue(fits._propagation_cache_always_fits)
+
+    overflow = _make_solver(model, "propagation", cached=True, cache_max_bodies=2)
+    test.assertFalse(overflow._propagation_cache_always_fits)
+
+
+class TestSteelPropagationInactivePhases(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_propagation_omits_phase4_without_dense_contact_candidates,
+    test_captured_inactive_to_active_phase_transitions_match_eager,
+    test_free_twist_staging_guards_velocity_limits_and_schedules,
+    test_cache_always_fits_respects_colliding_body_cap,
+):
+    add_function_test(TestSteelPropagationInactivePhases, _fn.__name__, _fn, devices=cuda_devices)
+
+
 if __name__ == "__main__":
     unittest.main()
